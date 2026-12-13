@@ -1,5 +1,6 @@
 import { createHash, timingSafeEqual } from "node:crypto";
 import { jwtVerify } from "jose";
+import { isDemoOriginAllowed } from "@/lib/origin";
 import { getSiteKeyRecord } from "@/lib/supabase";
 
 const demoSigningSecret = "verigate-local-demo-signing-key-not-for-production";
@@ -12,8 +13,9 @@ function configuredOrigins(): string[] {
     .filter(Boolean);
 }
 
-function allowedOrigin(origin: string): boolean {
+function allowedOrigin(origin: string, serverOrigin: string): boolean {
   if (configuredOrigins().includes(origin)) return true;
+  if (isDemoOriginAllowed(origin, serverOrigin)) return true;
   if (process.env.NODE_ENV === "production") return false;
 
   try {
@@ -24,12 +26,12 @@ function allowedOrigin(origin: string): boolean {
   }
 }
 
-function corsHeaders(origin: string | null): HeadersInit {
+function corsHeaders(origin: string | null, serverOrigin: string): HeadersInit {
   const headers: Record<string, string> = {
     "Cache-Control": "no-store",
     Vary: "Origin",
   };
-  if (origin && allowedOrigin(origin)) {
+  if (origin && allowedOrigin(origin, serverOrigin)) {
     headers["Access-Control-Allow-Origin"] = origin;
     headers["Access-Control-Allow-Methods"] = "POST, OPTIONS";
     headers["Access-Control-Allow-Headers"] = "Content-Type";
@@ -38,8 +40,13 @@ function corsHeaders(origin: string | null): HeadersInit {
   return headers;
 }
 
-function json(body: unknown, status: number, origin: string | null) {
-  return Response.json(body, { status, headers: corsHeaders(origin) });
+function json(
+  body: unknown,
+  status: number,
+  origin: string | null,
+  serverOrigin: string,
+) {
+  return Response.json(body, { status, headers: corsHeaders(origin, serverOrigin) });
 }
 
 function equalSecret(actual: string, expected: string): boolean {
@@ -75,33 +82,35 @@ function signingKey(origin: string | null): Uint8Array | null {
 
 export async function OPTIONS(request: Request) {
   const origin = request.headers.get("origin");
-  if (!origin || !allowedOrigin(origin)) {
-    return json({ error: "Origin is not authorized." }, 403, origin);
+  const serverOrigin = new URL(request.url).origin;
+  if (!origin || !allowedOrigin(origin, serverOrigin)) {
+    return json({ error: "Origin is not authorized." }, 403, origin, serverOrigin);
   }
-  return new Response(null, { status: 204, headers: corsHeaders(origin) });
+  return new Response(null, { status: 204, headers: corsHeaders(origin, serverOrigin) });
 }
 
 export async function POST(request: Request) {
   const origin = request.headers.get("origin");
-  if (origin && !allowedOrigin(origin)) {
-    return json({ error: "Origin is not authorized." }, 403, origin);
+  const serverOrigin = new URL(request.url).origin;
+  if (origin && !allowedOrigin(origin, serverOrigin)) {
+    return json({ error: "Origin is not authorized." }, 403, origin, serverOrigin);
   }
 
   let body: { token?: unknown; secretKey?: unknown };
   try {
     body = await request.json();
   } catch {
-    return json({ error: "Invalid JSON body." }, 400, origin);
+    return json({ error: "Invalid JSON body." }, 400, origin, serverOrigin);
   }
 
   if (typeof body.token !== "string" || typeof body.secretKey !== "string") {
-    return json({ error: "Token and secret key are required." }, 400, origin);
+    return json({ error: "Token and secret key are required." }, 400, origin, serverOrigin);
   }
 
   const key = signingKey(origin);
 
   if (!key) {
-    return json({ error: "JWT_SECRET is not configured." }, 503, origin);
+    return json({ error: "JWT_SECRET is not configured." }, 503, origin, serverOrigin);
   }
 
   let payload;
@@ -112,7 +121,7 @@ export async function POST(request: Request) {
       audience: "host-verification",
     }));
   } catch {
-    return json({ error: "Invalid or expired token." }, 401, origin);
+    return json({ error: "Invalid or expired token." }, 401, origin, serverOrigin);
   }
 
   if (
@@ -123,7 +132,7 @@ export async function POST(request: Request) {
     payload.basis !== "explicit_18_plus_with_anti_automation" ||
     (origin && payload.siteOrigin !== origin)
   ) {
-    return json({ error: "Token claims do not match this site." }, 401, origin);
+    return json({ error: "Token claims do not match this site." }, 401, origin, serverOrigin);
   }
 
   if (payload.siteKey === "pk_test_demo") {
@@ -131,10 +140,10 @@ export async function POST(request: Request) {
       process.env.VERIGATE_SECRET_KEY?.trim() ||
       (process.env.NODE_ENV !== "production" ? "sk_test_demo" : undefined);
     if (!expectedSecret) {
-      return json({ error: "Test verification is not configured." }, 503, origin);
+      return json({ error: "Test verification is not configured." }, 503, origin, serverOrigin);
     }
     if (!equalSecret(body.secretKey, expectedSecret)) {
-      return json({ error: "Invalid secret key." }, 401, origin);
+      return json({ error: "Invalid secret key." }, 401, origin, serverOrigin);
     }
   } else {
     const siteKey = await getSiteKeyRecord(payload.siteKey);
@@ -142,14 +151,14 @@ export async function POST(request: Request) {
     try {
       tokenDomain = new URL(payload.siteOrigin).host.toLowerCase();
     } catch {
-      return json({ error: "Token claims do not match this site." }, 401, origin);
+      return json({ error: "Token claims do not match this site." }, 401, origin, serverOrigin);
     }
     if (!siteKey || siteKey.domain.toLowerCase() !== tokenDomain) {
-      return json({ error: "Site key is invalid." }, 401, origin);
+      return json({ error: "Site key is invalid." }, 401, origin, serverOrigin);
     }
     const presentedHash = createHash("sha256").update(body.secretKey).digest("hex");
     if (!equalSecret(presentedHash, siteKey.secretKeyHash)) {
-      return json({ error: "Invalid secret key." }, 401, origin);
+      return json({ error: "Invalid secret key." }, 401, origin, serverOrigin);
     }
   }
 
@@ -159,7 +168,7 @@ export async function POST(request: Request) {
   }
 
   if (consumedTokens.has(payload.jti)) {
-    return json({ error: "Token has already been used." }, 409, origin);
+    return json({ error: "Token has already been used." }, 409, origin, serverOrigin);
   }
   consumedTokens.set(payload.jti, payload.exp ?? now + 600);
 
@@ -172,5 +181,6 @@ export async function POST(request: Request) {
     },
     200,
     origin,
+    serverOrigin,
   );
 }

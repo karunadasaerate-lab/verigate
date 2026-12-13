@@ -1,6 +1,7 @@
 import { SignJWT } from "jose";
 import { evaluateResponses, generateAdaptiveChallenge } from "@/lib/ai-gate";
 import { recordDistilledEvent, type DistilledSignal } from "@/lib/memory";
+import { isDemoOriginAllowed } from "@/lib/origin";
 import { getSiteKeyRecord } from "@/lib/supabase";
 
 const demoSigningSecret = "verigate-local-demo-signing-key-not-for-production";
@@ -45,7 +46,11 @@ function getRequestOrigin(request: Request, requestedSiteOrigin?: string): strin
   }
 }
 
-async function isAllowedOrigin(origin: string, siteKey: string): Promise<boolean> {
+async function isAllowedOrigin(
+  origin: string,
+  siteKey: string,
+  serverOrigin: string,
+): Promise<boolean> {
   const configuredOrigins = (process.env.VERIGATE_ALLOWED_ORIGINS ?? "")
     .split(",")
     .map((value) => value.trim())
@@ -53,15 +58,7 @@ async function isAllowedOrigin(origin: string, siteKey: string): Promise<boolean
 
   if (siteKey === "pk_test_demo") {
     if (configuredOrigins.includes(origin)) return true;
-    if (process.env.NODE_ENV !== "production") {
-      try {
-        const { hostname } = new URL(origin);
-        return hostname === "localhost" || hostname === "127.0.0.1";
-      } catch {
-        return false;
-      }
-    }
-    return false;
+    return isDemoOriginAllowed(origin, serverOrigin);
   }
 
   if (!siteKey.startsWith("pk_live_")) return false;
@@ -115,12 +112,13 @@ function signingKey(siteKey: string, origin: string): Uint8Array | null {
 
 export async function GET(request: Request) {
   const url = new URL(request.url);
+  const serverOrigin = url.origin;
   const siteKey = url.searchParams.get("siteKey");
   const attempt = Number(url.searchParams.get("attempt") ?? "1");
   const origin = getRequestOrigin(request, url.searchParams.get("siteOrigin") ?? undefined);
 
   if (!validSiteKey(siteKey)) return json({ error: "Invalid site key." }, 400);
-  if (!origin || !(await isAllowedOrigin(origin, siteKey))) {
+  if (!origin || !(await isAllowedOrigin(origin, siteKey, serverOrigin))) {
     return json({ error: "Origin is not authorized for this site key." }, 403);
   }
   if (!Number.isInteger(attempt) || attempt < 1 || attempt > 100) {
@@ -200,9 +198,10 @@ export async function POST(request: Request) {
   const requestedSiteOrigin =
     typeof body.siteOrigin === "string" ? body.siteOrigin : undefined;
   const origin = getRequestOrigin(request, requestedSiteOrigin);
+  const serverOrigin = new URL(request.url).origin;
 
   if (!validSiteKey(siteKey)) return json({ error: "Invalid site key." }, 400);
-  if (!origin || !(await isAllowedOrigin(origin, siteKey))) {
+  if (!origin || !(await isAllowedOrigin(origin, siteKey, serverOrigin))) {
     return json({ error: "Origin is not authorized for this site key." }, 403);
   }
   if (!Number.isInteger(attempt) || attempt < 1 || attempt > 100) {
