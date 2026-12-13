@@ -1,20 +1,10 @@
-import { SignJWT } from "jose";
+import { jwtVerify, SignJWT, type JWTPayload } from "jose";
 import { evaluateResponses, generateAdaptiveChallenge } from "@/lib/ai-gate";
 import { recordDistilledEvent, type DistilledSignal } from "@/lib/memory";
 import { isDemoOriginAllowed } from "@/lib/origin";
 import { getSiteKeyRecord } from "@/lib/supabase";
 
 const demoSigningSecret = "verigate-local-demo-signing-key-not-for-production";
-const issuedChallenges = new Map<
-  string,
-  {
-    siteKey: string;
-    siteOrigin: string;
-    attempt: number;
-    questions: string[];
-    expiresAt: number;
-  }
->();
 
 function parseSiteOrigin(value: string | null): string | null {
   if (!value) return null;
@@ -125,26 +115,32 @@ export async function GET(request: Request) {
     return json({ error: "Invalid attempt." }, 400);
   }
 
+  const key = signingKey(siteKey, origin);
+  if (!key) {
+    return json({ error: "JWT_SECRET must be at least 32 bytes." }, 503);
+  }
+
   const previousQuestions = url.searchParams
     .getAll("previousQuestion")
     .slice(-12)
     .map((question) => question.slice(0, 200));
   const questions = await generateAdaptiveChallenge(attempt, previousQuestions);
-  const now = Date.now();
-  for (const [challengeId, challenge] of issuedChallenges) {
-    if (challenge.expiresAt <= now) issuedChallenges.delete(challengeId);
-  }
-  const challengeId = crypto.randomUUID();
-  issuedChallenges.set(challengeId, {
+  const challengeToken = await new SignJWT({
     siteKey,
     siteOrigin: origin,
     attempt,
     questions,
-    expiresAt: now + 5 * 60 * 1000,
-  });
+  })
+    .setProtectedHeader({ alg: "HS256" })
+    .setIssuer("verigate")
+    .setAudience("gate-challenge")
+    .setJti(crypto.randomUUID())
+    .setIssuedAt()
+    .setExpirationTime("5m")
+    .sign(key);
 
   return json({
-    challengeId,
+    challengeToken,
     questions,
     attempt,
     basis: "disclosed_anti_automation",
@@ -161,7 +157,7 @@ export async function POST(request: Request) {
     telemetry?: unknown;
     siteOrigin?: unknown;
     isAdult?: unknown;
-    challengeId?: unknown;
+    challengeToken?: unknown;
   };
 
   try {
@@ -178,8 +174,8 @@ export async function POST(request: Request) {
   const answers = Array.isArray(body.answers)
     ? body.answers.filter((value): value is string => typeof value === "string")
     : [];
-  const challengeId =
-    typeof body.challengeId === "string" ? body.challengeId : "";
+  const challengeToken =
+    typeof body.challengeToken === "string" ? body.challengeToken : "";
   const telemetryValue =
     typeof body.telemetry === "object" && body.telemetry !== null
       ? (body.telemetry as Record<string, unknown>)
@@ -208,18 +204,34 @@ export async function POST(request: Request) {
     return json({ error: "Invalid attempt." }, 400);
   }
 
-  const issuedChallenge = issuedChallenges.get(challengeId);
+  const key = signingKey(siteKey, origin);
+  if (!key) {
+    return json({ error: "JWT_SECRET must be at least 32 bytes." }, 503);
+  }
+
+  if (!challengeToken) {
+    return json({ error: "Challenge expired or is invalid." }, 400);
+  }
+  let challengePayload: JWTPayload;
+  try {
+    ({ payload: challengePayload } = await jwtVerify(challengeToken, key, {
+      algorithms: ["HS256"],
+      issuer: "verigate",
+      audience: "gate-challenge",
+    }));
+  } catch {
+    return json({ error: "Challenge expired or is invalid." }, 400);
+  }
   if (
-    !issuedChallenge ||
-    issuedChallenge.expiresAt <= Date.now() ||
-    issuedChallenge.siteKey !== siteKey ||
-    issuedChallenge.siteOrigin !== origin ||
-    issuedChallenge.attempt !== attempt ||
-    JSON.stringify(issuedChallenge.questions) !== JSON.stringify(questions)
+    challengePayload.siteKey !== siteKey ||
+    challengePayload.siteOrigin !== origin ||
+    challengePayload.attempt !== attempt ||
+    !Array.isArray(challengePayload.questions) ||
+    !challengePayload.questions.every((question) => typeof question === "string") ||
+    JSON.stringify(challengePayload.questions) !== JSON.stringify(questions)
   ) {
     return json({ error: "Challenge expired or is invalid." }, 400);
   }
-  issuedChallenges.delete(challengeId);
 
   const result = await evaluateResponses({
     questions,
@@ -265,11 +277,6 @@ export async function POST(request: Request) {
       status: "cooldown",
       retryAfter: attempt === 1 ? 60 * 60 * 1000 : 24 * 60 * 60 * 1000,
     });
-  }
-
-  const key = signingKey(siteKey, origin);
-  if (!key) {
-    return json({ error: "JWT_SECRET must be at least 32 bytes." }, 503);
   }
 
   const token = await new SignJWT({

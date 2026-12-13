@@ -32,7 +32,7 @@ function markTypingStart(starts: Array<number | null>, index: number, value: str
 
 export default function EmbedPage() {
   const [siteKey, setSiteKey] = useState("");
-  const [challengeId, setChallengeId] = useState("");
+  const [challengeToken, setChallengeToken] = useState("");
   const [aiReviewEnabled, setAiReviewEnabled] = useState<boolean | null>(null);
   const [questions, setQuestions] = useState<string[]>([]);
   const [answers, setAnswers] = useState(["", ""]);
@@ -162,21 +162,21 @@ export default function EmbedPage() {
 
       const response = await fetch(`/api/gate?${query}`, { cache: "no-store" });
       const data = (await response.json()) as {
-        challengeId?: string;
+        challengeToken?: string;
         questions?: string[];
         aiReviewEnabled?: boolean;
         error?: string;
       };
       if (
         !response.ok ||
-        typeof data.challengeId !== "string" ||
+        typeof data.challengeToken !== "string" ||
         !Array.isArray(data.questions) ||
         data.questions.length !== 2
       ) {
         throw new Error(data.error ?? "Unable to load the anti-automation challenge.");
       }
 
-      setChallengeId(data.challengeId);
+      setChallengeToken(data.challengeToken);
       setAiReviewEnabled(data.aiReviewEnabled === true);
       setQuestions(data.questions);
       setAnswers(["", ""]);
@@ -227,7 +227,7 @@ export default function EmbedPage() {
   };
 
   const submit = async () => {
-    if (!siteKey || !challengeId || !confirmed || state !== "challenge") return;
+    if (!siteKey || !challengeToken || !confirmed || state !== "challenge") return;
     setState("submitting");
     setErrorMessage("");
 
@@ -249,7 +249,7 @@ export default function EmbedPage() {
           siteKey,
           siteOrigin: parentOrigin(),
           attempt,
-          challengeId,
+          challengeToken,
           questions,
           answers,
           isAdult: confirmed,
